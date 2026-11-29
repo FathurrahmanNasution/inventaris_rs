@@ -105,11 +105,70 @@ async function list({ search = '', category = '', filter = '', active, page = '1
   };
 }
 
-// Kategori bawaan + kategori yang sudah dipakai obat di database, urut abjad ("Lainnya" di akhir).
+const byName = (a, b) => (a === 'Lainnya') - (b === 'Lainnya') || a.localeCompare(b, 'id');
+
+// Master kategori dari tabel categories (REQ-MED-004) digabung dengan kategori yang dipakai obat,
+// urut abjad dengan "Lainnya" di akhir. Bila migrasi 003 belum dijalankan (tabel belum ada),
+// daftar jatuh ke kategori bawaan + yang dipakai obat agar halaman tetap berfungsi.
 async function categories() {
   const used = (await query('SELECT DISTINCT category FROM medicines ORDER BY category')).rows.map(row => row.category);
-  return [...new Set([...CATEGORIES, ...used])]
-    .sort((a, b) => (a === 'Lainnya') - (b === 'Lainnya') || a.localeCompare(b, 'id'));
+  let master = CATEGORIES;
+  try {
+    master = (await query('SELECT name FROM categories ORDER BY name')).rows.map(row => row.name);
+  } catch (error) {
+    if (error.code !== '42P01') throw error;
+  }
+  return [...new Set([...master, ...used])].sort(byName);
+}
+
+function categoryName(value, label = 'Nama kategori') {
+  return requiredText(value, label, 100).replace(/\s+/g, ' ');
+}
+
+async function findCategory(client, name) {
+  return (await client.query('SELECT name FROM categories WHERE lower(name) = lower($1)', [name])).rows[0];
+}
+
+async function createCategory(body = {}, actorId = null, ipAddress = null) {
+  const name = categoryName(body.name);
+  return withTransaction(async client => {
+    if (await findCategory(client, name)) fail('Kategori sudah ada.', 409);
+    await client.query('INSERT INTO categories (name) VALUES ($1)', [name]);
+    await writeAuditLog(actorId, ('category_create: name=' + name).slice(0, 100), ipAddress, client);
+    return { name };
+  });
+}
+
+async function renameCategory(oldName, body = {}, actorId = null, ipAddress = null) {
+  const current = categoryName(oldName, 'Kategori');
+  const name = categoryName(body.name);
+  return withTransaction(async client => {
+    const existing = await findCategory(client, current);
+    if (!existing) fail('Kategori tidak ditemukan.', 404);
+    const clash = await findCategory(client, name);
+    if (clash && clash.name !== existing.name) fail('Kategori sudah ada.', 409);
+    // Hitung obat terdampak sebelum mengganti nama: dengan foreign key ON UPDATE CASCADE obat
+    // sudah ikut pindah saat UPDATE categories, sehingga UPDATE kedua (cadangan bila foreign key
+    // belum terpasang) bisa mengenai 0 baris.
+    const affected = Number((await client.query('SELECT COUNT(*)::int AS n FROM medicines WHERE category = $1', [existing.name])).rows[0].n);
+    await client.query('UPDATE categories SET name = $1 WHERE name = $2', [name, existing.name]);
+    await client.query('UPDATE medicines SET category = $1 WHERE category = $2', [name, existing.name]);
+    await writeAuditLog(actorId, ('category_rename: ' + existing.name + ' -> ' + name).slice(0, 100), ipAddress, client);
+    return { name, previous: existing.name, medicines_updated: affected };
+  });
+}
+
+async function deleteCategory(rawName, actorId = null, ipAddress = null) {
+  const name = categoryName(rawName, 'Kategori');
+  return withTransaction(async client => {
+    const existing = await findCategory(client, name);
+    if (!existing) fail('Kategori tidak ditemukan.', 404);
+    const used = Number((await client.query('SELECT COUNT(*)::int AS n FROM medicines WHERE category = $1', [existing.name])).rows[0].n);
+    if (used > 0) fail(`Kategori masih dipakai oleh ${used} obat. Pindahkan obat tersebut ke kategori lain lebih dulu.`, 409);
+    await client.query('DELETE FROM categories WHERE name = $1', [existing.name]);
+    await writeAuditLog(actorId, ('category_delete: name=' + existing.name).slice(0, 100), ipAddress, client);
+    return { name: existing.name };
+  });
 }
 
 // Perubahan data obat dan log audit disimpan dalam satu transaksi (REQ-AUTH-007).
@@ -177,6 +236,9 @@ module.exports = {
   CATEGORIES,
   UNITS,
   categories,
+  createCategory,
+  renameCategory,
+  deleteCategory,
   list,
   create,
   setStatus
