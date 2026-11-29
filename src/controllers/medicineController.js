@@ -18,4 +18,19 @@ async function categories(req, res) {
   res.json({ success: true, data: (await service.categories()).map(name => ({ name })) });
 }
 
-module.exports = { list, create, setStatus, categories };
+async function createCategory(req, res) {
+  const data = await service.createCategory(req.body, req.user.user_id, req.ip);
+  res.status(201).json({ success: true, message: 'Kategori berhasil ditambahkan.', data });
+}
+
+async function renameCategory(req, res) {
+  const data = await service.renameCategory(req.params.name, req.body, req.user.user_id, req.ip);
+  res.json({ success: true, message: 'Kategori berhasil diubah.', data });
+}
+
+async function deleteCategory(req, res) {
+  const data = await service.deleteCategory(req.params.name, req.user.user_id, req.ip);
+  res.json({ success: true, message: 'Kategori berhasil dihapus.', data });
+}
+
+module.exports = { list, create, setStatus, categories, createCategory, renameCategory, deleteCategory };

@@ -289,6 +289,35 @@ function createDb() {
       return { rows: rows.slice(offset, offset + limit).map(r => ({ ...r, total })) };
     }
 
+    // ---- master kategori (migrasi 003). state.categories undefined = tabel belum dibuat ----
+    if (/\bcategories\b/.test(q) && !q.includes('category FROM medicines')) {
+      if (!Array.isArray(state.categories)) {
+        const error = new Error('relation "categories" does not exist'); error.code = '42P01'; throw error;
+      }
+      if (q === 'SELECT name FROM categories ORDER BY name')
+        return { rows: [...state.categories].sort().map(name => ({ name })) };
+      if (q === 'SELECT name FROM categories WHERE lower(name) = lower($1)')
+        return { rows: state.categories.filter(n => n.toLowerCase() === params[0].toLowerCase()).map(name => ({ name })) };
+      if (q === 'INSERT INTO categories (name) VALUES ($1)') {
+        if (state.categories.includes(params[0])) { const e = new Error('duplicate key'); e.code = '23505'; throw e; }
+        state.categories.push(params[0]); return { rows: [], rowCount: 1 };
+      }
+      if (q === 'UPDATE categories SET name = $1 WHERE name = $2') {
+        const i = state.categories.indexOf(params[1]); if (i >= 0) state.categories[i] = params[0];
+        return { rows: [], rowCount: i >= 0 ? 1 : 0 };
+      }
+      if (q === 'DELETE FROM categories WHERE name = $1') {
+        const before = state.categories.length; state.categories = state.categories.filter(n => n !== params[0]);
+        return { rows: [], rowCount: before - state.categories.length };
+      }
+    }
+    if (q === 'UPDATE medicines SET category = $1 WHERE category = $2') {
+      const hit = state.medicines.filter(m => m.category === params[1]); hit.forEach(m => { m.category = params[0]; });
+      return { rows: [], rowCount: hit.length };
+    }
+    if (q === 'SELECT COUNT(*)::int AS n FROM medicines WHERE category = $1')
+      return { rows: [{ n: state.medicines.filter(m => m.category === params[0]).length }] };
+
     // ---- data obat: tambah ----
     if (q.startsWith('INSERT INTO medicines')) {
       if (state.medicines.some(m => m.medicine_code === params[0])) {

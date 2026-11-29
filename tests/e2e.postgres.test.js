@@ -51,6 +51,8 @@ if (!url) {
     await bootstrap.query('CREATE SCHEMA ' + schema);
     await pool.query(sqlFile('tests/fixtures/stock-schema.sql'));
     await pool.query(sqlFile('migrations/001_stock_documents.sql'));
+    await pool.query(sqlFile('migrations/002_stock_opname.sql'));
+    await pool.query(sqlFile('migrations/003_categories.sql'));
     await pool.query("INSERT INTO users (username, password_hash, role) VALUES ('e2e_admin', $1, 'admin')", [await bcrypt.hash(PW.admin, 10)]);
     today = (await pool.query("SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Jakarta')::date::text AS d")).rows[0].d;
     day = n => new Date(Date.parse(today) + n * 864e5).toISOString().slice(0, 10);
@@ -170,7 +172,53 @@ if (!url) {
     assert.equal((await call('gudang', '/api/stock/history')).status, 400, 'medicine_code wajib');
   });
 
-  test('6. Nonaktif obat & akun: obat hilang dari lookup stok, sesi akun nonaktif ditolak, halaman RBAC', async () => {
+  test('6. Stock Opname di tabel dari migrasi 002: input fisik, ajukan, setujui, stok disesuaikan FEFO (D-001)', async () => {
+    assert.equal((await call('pelayanan', '/api/laporan/opname', { method: 'POST', body: { reference_number: 'X' } })).status, 403);
+    const created = await call('gudang', '/api/laporan/opname', { method: 'POST', body: { reference_number: 'OPN-E2E-1' } });
+    assert.equal(created.status, 201, JSON.stringify(created.data));
+    const id = created.data.data.opname_id;
+    const detail = (await call('gudang', '/api/laporan/opname/' + id)).data.data;
+    assert.equal(detail.status, 'draft');
+    assert.deepEqual(detail.items.map(i => [i.medicine_code, Number(i.system_qty)]).sort(), [['E2EAMX', 100], ['E2EPCT', 0]], 'stok sistem dibekukan');
+    const noNote = await call('gudang', '/api/laporan/opname/' + id + '/items', { method: 'PATCH', body: { items: [{ medicine_code: 'E2EAMX', physical_qty: 98 }] } });
+    assert.equal(noNote.status, 400, 'selisih wajib keterangan (REQ-REP-001)');
+    const input = await call('gudang', '/api/laporan/opname/' + id + '/items', { method: 'PATCH', body: { items: [
+      { medicine_code: 'E2EAMX', physical_qty: 98, note: '2 kapsul rusak' }, { medicine_code: 'E2EPCT', physical_qty: 0 }] } });
+    assert.equal(input.status, 200, JSON.stringify(input.data));
+    assert.equal((await call('gudang', '/api/laporan/opname/' + id + '/submit', { method: 'POST' })).status, 200);
+    assert.equal((await call('gudang', '/api/laporan/opname/' + id + '/approve', { method: 'POST', body: {} })).status, 403, 'REQ-REP-003');
+    const approved = await call('kepala_farmasi', '/api/laporan/opname/' + id + '/approve', { method: 'POST', body: { note: 'sesuai' } });
+    assert.equal(approved.status, 200, JSON.stringify(approved.data));
+    assert.equal((await call('gudang', '/api/laporan/opname/' + id)).data.data.status, 'approved');
+    const adj = (await pool.query("SELECT batch_number, quantity FROM stock_transactions WHERE transaction_type='ADJUSTMENT'")).rows;
+    assert.deepEqual(adj.map(t => [t.batch_number, Number(t.quantity)]), [['E2E-B2', -2]]);
+    assert.equal((await call('gudang', '/api/medicines?search=E2EAMX')).data.data.data[0].total_stock, 98);
+    assert.equal((await call('gudang', '/api/laporan/stock-card?medicine_code=E2EAMX')).data.data.final_balance, 98);
+    const second = (await call('gudang', '/api/laporan/opname', { method: 'POST', body: { reference_number: 'OPN-E2E-2' } })).data.data.opname_id;
+    assert.equal((await call('gudang', '/api/laporan/opname/' + second + '/cancel', { method: 'POST' })).status, 200);
+    assert.equal((await pool.query('SELECT 1 FROM stock_opname WHERE opname_id = $1', [second])).rowCount, 0, 'sesi dibatalkan dihapus');
+  });
+
+  test('7. Kelola kategori di tabel dari migrasi 003: tambah, ganti nama ikut ke obat, hapus dibatasi (D-002)', async () => {
+    assert.equal((await pool.query("SELECT 1 FROM pg_constraint WHERE conname = 'medicines_category_fkey'")).rowCount, 1, 'foreign key terpasang');
+    assert.equal((await call('gudang', '/api/categories', { method: 'POST', body: { name: 'Vitamin E2E' } })).status, 403);
+    assert.equal((await call('kepala_farmasi', '/api/categories', { method: 'POST', body: { name: 'Vitamin E2E' } })).status, 201);
+    assert.equal((await call('kepala_farmasi', '/api/categories', { method: 'POST', body: { name: 'vitamin e2e' } })).status, 409);
+    const renamed = await call('kepala_farmasi', '/api/categories/Antibiotik', { method: 'PATCH', body: { name: 'Antibiotika' } });
+    assert.equal(renamed.status, 200, JSON.stringify(renamed.data));
+    assert.equal(renamed.data.data.medicines_updated, 1, 'jumlah obat terdampak benar walau FK sudah meng-cascade');
+    assert.equal((await pool.query("SELECT category FROM medicines WHERE medicine_code='E2EAMX'")).rows[0].category, 'Antibiotika');
+    const blocked = await call('kepala_farmasi', '/api/categories/Antibiotika', { method: 'DELETE', body: {} });
+    assert.equal(blocked.status, 409); assert.match(blocked.data.message, /masih dipakai oleh 1 obat/);
+    await assert.rejects(pool.query("DELETE FROM categories WHERE name = 'Antibiotika'"), { code: '23001' }, 'FK (ON DELETE RESTRICT) juga menolak langsung di database');
+    assert.equal((await call('kepala_farmasi', '/api/categories/' + encodeURIComponent('Vitamin E2E'), { method: 'DELETE', body: {} })).status, 200);
+    const names = (await call('pelayanan', '/api/categories')).data.data.map(c => c.name);
+    assert.ok(names.includes('Antibiotika') && !names.includes('Antibiotik') && !names.includes('Vitamin E2E') && names.at(-1) === 'Lainnya');
+    const actions = (await pool.query("SELECT action FROM audit_logs WHERE action LIKE 'category_%' ORDER BY log_id")).rows.map(r => r.action);
+    assert.deepEqual(actions, ['category_create: name=Vitamin E2E', 'category_rename: Antibiotik -> Antibiotika', 'category_delete: name=Vitamin E2E']);
+  });
+
+  test('8. Nonaktif obat & akun: obat hilang dari lookup stok, sesi akun nonaktif ditolak, halaman RBAC', async () => {
     assert.equal((await call('gudang', '/api/medicines/E2EPCT/status', { method: 'PATCH', body: { is_active: false } })).status, 403);
     assert.equal((await call('kepala_farmasi', '/api/medicines/E2EPCT/status', { method: 'PATCH', body: { is_active: false } })).status, 200);
     assert.ok(!(await call('gudang', '/api/stock/medicines?limit=500')).data.data.data.some(m => m.medicine_code === 'E2EPCT'));

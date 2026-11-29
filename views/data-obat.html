@@ -423,6 +423,70 @@
     background: rgba(31, 42, 74, .5);
   }
 
+  .headbtns {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  #catDlg {
+    width: min(520px, 94vw);
+  }
+
+  #catDlg .sub {
+    margin: 4px 0 10px;
+  }
+
+  .catadd {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+
+  .catadd input {
+    flex: 1;
+  }
+
+  .catlist {
+    max-height: 320px;
+    overflow-y: auto;
+    border: 1px solid var(--border, #e2e8f0);
+    border-radius: 6px;
+  }
+
+  .catlist td {
+    padding: 8px 10px;
+    vertical-align: middle;
+  }
+
+  .catlist td.ops {
+    text-align: right;
+    white-space: nowrap;
+  }
+
+  .catlist .used {
+    color: var(--muted);
+    font-size: 12px;
+  }
+
+  .catlist input {
+    width: 100%;
+  }
+
+  .catlist table {
+    width: 100%;
+  }
+
+  @media (max-width: 480px) {
+    .catlist td.ops {
+      white-space: normal;
+    }
+
+    .catlist td.ops .lnk {
+      margin: 2px 0;
+    }
+  }
+
   .empty {
     text-align: center;
     color: var(--muted);
@@ -520,7 +584,10 @@
 <main>
   <div class="head">
     <div><h1>Katalog Inventaris Obat</h1><p class="sub">Master data obat, ambang batas stok, dan harga satuan.</p></div>
-    <button class="btn blue" id="add" data-need="kelolaObat">+ Tambah obat</button>
+    <div class="headbtns">
+      <button class="btn ghost" id="manageCats" data-need="kelolaObat">Kelola kategori</button>
+      <button class="btn blue" id="add" data-need="kelolaObat">+ Tambah obat</button>
+    </div>
   </div>
   <div id="msg" class="alert" role="alert"></div>
   <div class="card">
@@ -557,6 +624,18 @@
     </div>
     <div class="actions"><button class="btn" id="save" type="submit">Simpan</button><button class="btn ghost" type="button" id="cancel">Batal</button></div>
   </form>
+</dialog>
+
+<dialog id="catDlg" aria-labelledby="catTitle">
+  <h2 id="catTitle">Kelola kategori terapi</h2>
+  <p class="sub">Kategori yang masih dipakai obat tidak dapat dihapus. Mengganti nama kategori juga mengubah kategori obat terkait.</p>
+  <div id="cmsg" class="alert" role="alert"></div>
+  <form id="catForm" class="catadd" novalidate>
+    <input id="newCat" maxlength="100" placeholder="Nama kategori baru" aria-label="Nama kategori baru">
+    <button class="btn" id="addCat" type="submit">Tambah</button>
+  </form>
+  <div class="catlist"><table><tbody id="catRows"></tbody></table></div>
+  <div class="actions"><button class="btn ghost" type="button" id="closeCats">Tutup</button></div>
 </dialog>
 
 <script>
@@ -652,15 +731,64 @@ $('frm').onsubmit = async e => {
   finally { $('save').disabled = false; }
 };
 
+/* ===== Kelola kategori (REQ-MED-004, khusus Kepala Farmasi; otorisasi tetap di server) ===== */
+const DEFAULT_CATS = ['Antibiotik', 'Analgesik', 'Antihipertensi', 'Antidiabetik', 'Antasida', 'Analgesik Injeksi', 'Lainnya']; // cadangan bila /api/categories gagal
+let CATS = [];
+async function loadCategories() {
+  try { CATS = (await api('/api/categories')).map(x => x.name); }
+  catch (e) { CATS = DEFAULT_CATS; flash($('msg'), 'Kategori belum bisa dimuat dari server, memakai daftar bawaan. ' + e.message); }
+  const picked = $('cat').value;
+  $('cat').innerHTML = '<option value="">Semua kategori</option>' + opts(CATS);
+  $('cat').value = CATS.includes(picked) ? picked : '';
+  $('cat2').innerHTML = '<option value="">Pilih kategori</option>' + opts(CATS);
+}
+function renderCats() {
+  $('catRows').innerHTML = CATS.length ? CATS.map(c => `<tr data-name="${esc(c)}"><td class="cname">${esc(c)}</td>
+    <td class="ops"><button type="button" class="lnk ghost" data-op="edit">Ubah</button> <button type="button" class="lnk" data-op="del">Hapus</button></td></tr>`).join('')
+    : '<tr><td class="empty">Belum ada kategori.</td></tr>';
+}
+async function afterCategoryChange(msg) {
+  await loadCategories(); renderCats(); flash($('cmsg'), msg, true); load();
+}
+$('manageCats').onclick = () => { $('cmsg').className = 'alert'; $('catForm').reset(); renderCats(); $('catDlg').showModal(); $('newCat').focus(); };
+$('closeCats').onclick = () => $('catDlg').close();
+$('catForm').onsubmit = async e => {
+  e.preventDefault();
+  const name = $('newCat').value.trim();
+  if (!name) return flash($('cmsg'), 'Nama kategori wajib diisi.');
+  $('addCat').disabled = true;
+  try { await api('/api/categories', { method: 'POST', body: { name } }); $('catForm').reset(); await afterCategoryChange(`Kategori ${name} ditambahkan.`); }
+  catch (err) { flash($('cmsg'), err.message); }
+  finally { $('addCat').disabled = false; }
+};
+$('catRows').onclick = async e => {
+  const btn = e.target.closest('button'); if (!btn) return;
+  const tr = btn.closest('tr'), name = tr.dataset.name, path = '/api/categories/' + encodeURIComponent(name);
+  if (btn.dataset.op === 'edit') {
+    tr.querySelector('.cname').innerHTML = `<input maxlength="100" value="${esc(name)}" aria-label="Nama baru untuk ${esc(name)}">`;
+    tr.querySelector('.ops').innerHTML = '<button type="button" class="lnk on" data-op="save">Simpan</button> <button type="button" class="lnk ghost" data-op="cancel">Batal</button>';
+    tr.querySelector('input').focus();
+  } else if (btn.dataset.op === 'cancel') renderCats();
+  else if (btn.dataset.op === 'save') {
+    const next = tr.querySelector('input').value.trim();
+    if (!next) return flash($('cmsg'), 'Nama kategori wajib diisi.');
+    if (next === name) return renderCats();
+    btn.disabled = true;
+    try { const r = await api(path, { method: 'PATCH', body: { name: next } }); await afterCategoryChange(`Kategori ${name} diubah menjadi ${next} (${r.medicines_updated} obat ikut diperbarui).`); }
+    catch (err) { btn.disabled = false; flash($('cmsg'), err.message); }
+  } else if (btn.dataset.op === 'del') {
+    if (!confirm(`Hapus kategori ${name}?`)) return;
+    btn.disabled = true;
+    try { await api(path, { method: 'DELETE', body: {} }); await afterCategoryChange(`Kategori ${name} dihapus.`); }
+    catch (err) { btn.disabled = false; flash($('cmsg'), err.message); }   // mis. "Kategori masih dipakai oleh 3 obat"
+  }
+};
+
 (async () => {
   await boot('/data-obat');
   $('unit').innerHTML = opts(UNITS);
   const f = new URLSearchParams(location.search).get('filter'); if (f) $('flt').value = f;
-  const DEFAULT_CATS = ['Antibiotik', 'Analgesik', 'Antihipertensi', 'Antidiabetik', 'Antasida', 'Analgesik Injeksi', 'Lainnya']; // cadangan bila /api/categories gagal
-  let n;
-  try { n = (await api('/api/categories')).map(x => x.name); }
-  catch (e) { n = DEFAULT_CATS; flash($('msg'), 'Kategori belum bisa dimuat dari server, memakai daftar bawaan. ' + e.message); }
-  $('cat').innerHTML += opts(n); $('cat2').innerHTML = '<option value="">Pilih kategori</option>' + opts(n);
+  await loadCategories();
   load();
   if (new URLSearchParams(location.search).get('add') && can('kelolaObat')) $('add').click();
 })();

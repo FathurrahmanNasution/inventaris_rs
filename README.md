@@ -53,7 +53,7 @@ Login Admin diarahkan ke `/admin`, peran lain ke `/dashboard`. Menu dan tombol d
 | :--- | :--- | :--- |
 | Autentikasi & Pengguna | `/login`, `/admin`, `/account/password` | Login, logout, ganti sandi, kunci 15 menit setelah 5 kali gagal, kelola akun, audit log |
 | Dashboard | `/dashboard` | 4 kartu metrik, tren pengeluaran 6 bulan, alert, transaksi terakhir, komposisi kategori, aksi cepat per peran |
-| Data Obat | `/data-obat` | Cari, filter kategori dan status, tambah obat, aktif/nonaktif (tanpa hapus permanen) |
+| Data Obat | `/data-obat` | Cari, filter kategori dan status, tambah obat, aktif/nonaktif (tanpa hapus permanen), kelola kategori |
 | Stok Masuk | `/stok-masuk` | Penerimaan per batch, validasi kedaluwarsa, bukti penerimaan |
 | Stok Keluar | `/stok-keluar` | Alokasi FEFO lintas batch otomatis, cegah stok negatif, bukti pengeluaran |
 | Monitoring | `/monitoring` | Batch kritis (≤ 30 hari) dan perhatian (31–90 hari), tab stok menipis, catat tindak lanjut |
@@ -81,7 +81,10 @@ Semua request tulis wajib `Content-Type: application/json` dan berasal dari orig
 | `GET` | `/api/medicines?search=&category=&filter=&active=1&page=1&limit=20` | Terautentikasi | Daftar obat dengan `total_stock`, `is_active`, `days` (kedaluwarsa terdekat) |
 | `POST` | `/api/medicines` | `kepala_farmasi` | Tambah obat |
 | `PATCH` | `/api/medicines/:code/status` | `kepala_farmasi` | Aktif/nonaktif (`is_active`) |
-| `GET` | `/api/categories` | Terautentikasi | Kategori bawaan + kategori yang sudah dipakai |
+| `GET` | `/api/categories` | Terautentikasi | Master kategori + kategori yang sudah dipakai obat |
+| `POST` | `/api/categories` | `kepala_farmasi` | Tambah kategori (`name`); nama ganda ditolak tanpa membedakan huruf besar/kecil |
+| `PATCH` | `/api/categories/:name` | `kepala_farmasi` | Ganti nama kategori; obat yang memakainya ikut diperbarui |
+| `DELETE` | `/api/categories/:name` | `kepala_farmasi` | Hapus kategori yang tidak dipakai obat (body `{}`) |
 | `POST` | `/api/stock/in` | `gudang`, `kepala_farmasi` | Catat penerimaan (stok masuk) |
 | `POST` | `/api/stock/out` | `pelayanan`, `kepala_farmasi` | Catat pengeluaran dengan FEFO |
 | `GET` | `/api/stock/receipts` | Terautentikasi | Penerimaan terakhir |
@@ -132,9 +135,17 @@ inventaris_rs/
 
 ## 🗄️ Database dan Migrasi
 
-Tabel: `users`, `audit_logs`, `medicines`, `medicine_batches`, `stock_transactions`, `stock_documents`, `stock_opname`, `stock_opname_items`. Semuanya sudah terpasang di database Neon tim.
+Tabel: `users`, `audit_logs`, `medicines`, `medicine_batches`, `stock_transactions`, `stock_documents`, `stock_opname`, `stock_opname_items`, `categories`.
 
-File di `migrations/` bersifat aditif dan **tidak dijalankan otomatis** saat aplikasi start. Jalankan manual lewat SQL Editor Neon atau `psql`, uji dulu di branch Neon, baru di branch utama. Tidak ada seed akun otomatis.
+File di `migrations/` bersifat aditif dan **tidak dijalankan otomatis** saat aplikasi start. Jalankan manual secara berurutan lewat SQL Editor Neon atau `psql`, uji dulu di branch Neon, baru di branch utama. Tidak ada seed akun otomatis.
+
+| Migrasi | Isi | Catatan |
+|---|---|---|
+| `001_stock_documents.sql` | Dokumen transaksi stok masuk/keluar | Sudah terpasang di Neon |
+| `002_stock_opname.sql` | Tabel `stock_opname` dan `stock_opname_items` | Sudah ada di Neon; aman dijalankan ulang (`IF NOT EXISTS`), wajib untuk database baru |
+| `003_categories.sql` | Master kategori obat (REQ-MED-004) + foreign key dari `medicines.category` | Jalankan di Neon sebelum memakai fitur Kelola kategori; aman dijalankan ulang |
+
+Tabel dasar (`users`, `medicines`, dan seterusnya) ada di `tests/fixtures/stock-schema.sql`. Database baru = fixture tersebut lalu semua file migrasi. `tests/schema.test.js` memastikan setiap tabel yang dipakai kode memang dibuat di repositori.
 
 ---
 
@@ -150,7 +161,7 @@ Tes tambahan yang memerlukan PostgreSQL lokal khusus (tidak pernah memakai `DATA
 
 - `npm run test:stock` dengan `STOCK_TEST_DATABASE_URL` ke database `stock_inventory_test`
 - `npm run test:admin` dengan `ADMIN_TEST_DATABASE_URL` ke database `admin_inventory_test`
-- `npm run test:e2e` dengan `E2E_TEST_DATABASE_URL` ke database `e2e_inventory_test`: alur lintas modul (Admin membuat akun, login per peran, tambah obat, stok masuk, stok keluar FEFO, Data Obat/Monitoring/Dashboard/Laporan) di PostgreSQL sungguhan. Tabel opname belum ada di fixture/migrasi, jadi alur opname tidak termasuk.
+- `npm run test:e2e` dengan `E2E_TEST_DATABASE_URL` ke database `e2e_inventory_test`: alur lintas modul (Admin membuat akun, login per peran, tambah obat, stok masuk, stok keluar FEFO, Data Obat/Monitoring/Dashboard/Laporan, stock opname sampai disetujui, kelola kategori) di PostgreSQL sungguhan, memakai fixture ditambah semua file migrasi.
 - Smoke test browser (Python Playwright + Edge): `python tests/navigation-ui-smoke.py`, `python tests/stock-ui-smoke.py`, `python tests/admin-ui-smoke.py`
 
 ---

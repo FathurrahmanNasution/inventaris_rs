@@ -40,6 +40,7 @@ beforeEach(() => {
     { batch_number: 'OMP-1', medicine_code: 'OMP20', current_qty: 40, expired_date: '2027-03-01', supplier: 'PBF' },   // menipis (40 <= 50)
     { batch_number: 'AMB-1', medicine_code: 'AMBSYR', current_qty: 36, expired_date: '2026-12-31', supplier: 'PBF' }
   ];
+  db.state.categories = undefined;   // tabel categories belum dibuat (sebelum migrasi 003)
   db.state.transactions = []; db.state.opname = []; db.state.opnameItems = []; db.state.logs = [];
   db.state.seq = { opname: 0, item: 0, tx: 0, log: 0 };
 });
@@ -94,6 +95,72 @@ test('categories include every category already used in the database', async () 
   assert.ok(!names.includes('Antidiabetes'), 'tidak ada nama ganda untuk antidiabetik');
   assert.equal(names.at(-1), 'Lainnya');
   assert.equal(new Set(names).size, names.length, 'tanpa duplikat');
+});
+
+// ---- Kelola kategori (REQ-MED-004), tabel categories dari migrasi 003 ----
+const MASTER = ['Antibiotik', 'Analgesik', 'Antihipertensi', 'Antidiabetik', 'Antasida', 'Analgesik Injeksi', 'Lainnya', 'Lambung', 'Mukolitik'];
+const cat = (method, name, body, jwt) =>
+  request('/api/categories' + (name ? '/' + encodeURIComponent(name) : ''), { method, body, jwt });
+
+test('category management is limited to Kepala Farmasi; every role can read the list', async () => {
+  db.state.categories = [...MASTER];
+  for (const id of Object.values(ID)) assert.equal((await request('/api/categories', { jwt: token(id) })).status, 200);
+  for (const id of [ID.admin, ID.gudang, ID.pelayanan]) {
+    assert.equal((await cat('POST', null, { name: 'Vitamin' }, token(id))).status, 403);
+    assert.equal((await cat('PATCH', 'Lambung', { name: 'Gastro' }, token(id))).status, 403);
+    assert.equal((await cat('DELETE', 'Antasida', {}, token(id))).status, 403);
+  }
+  assert.equal((await cat('POST', null, { name: 'Vitamin' })).status, 401);
+  assert.deepEqual(db.state.categories, MASTER, 'tidak ada perubahan');
+  assert.equal(db.state.logs.length, 0);
+});
+
+test('Kepala Farmasi adds a category; duplicates and empty names are rejected (REQ-MED-004)', async () => {
+  db.state.categories = [...MASTER];
+  const jwt = token(ID.kepala);
+  const added = await cat('POST', null, { name: '  Vitamin  dan Suplemen ' }, jwt);
+  assert.equal(added.status, 201);
+  assert.equal(added.data.data.name, 'Vitamin dan Suplemen', 'spasi dirapikan');
+  const names = (await request('/api/categories', { jwt })).data.data.map(c => c.name);
+  assert.ok(names.includes('Vitamin dan Suplemen'));
+  assert.equal(names.at(-1), 'Lainnya');
+  const dup = await cat('POST', null, { name: 'vitamin DAN suplemen' }, jwt);
+  assert.equal(dup.status, 409);
+  assert.equal(dup.data.message, 'Kategori sudah ada.');
+  assert.equal((await cat('POST', null, { name: '   ' }, jwt)).status, 400);
+  assert.equal((await cat('POST', null, { name: 'x'.repeat(101) }, jwt)).status, 400);
+  // kategori baru langsung bisa dipakai untuk obat baru
+  assert.equal((await request('/api/medicines', { method: 'POST', body: newMedicine({ category: 'Vitamin dan Suplemen' }), jwt })).status, 201);
+  assert.deepEqual(db.state.logs.map(l => l.action), ['category_create: name=Vitamin dan Suplemen', 'medicine_create: code=CPT25']);
+});
+
+test('renaming a category also moves the medicines that use it', async () => {
+  db.state.categories = [...MASTER];
+  const jwt = token(ID.kepala);
+  const renamed = await cat('PATCH', 'Mukolitik', { name: 'Mukolitik & Ekspektoran' }, jwt);
+  assert.equal(renamed.status, 200);
+  assert.deepEqual(renamed.data.data, { name: 'Mukolitik & Ekspektoran', previous: 'Mukolitik', medicines_updated: 1 });
+  assert.equal(db.state.medicines.find(m => m.medicine_code === 'AMBSYR').category, 'Mukolitik & Ekspektoran');
+  assert.ok(!db.state.categories.includes('Mukolitik'));
+  assert.equal((await cat('PATCH', 'Lambung', { name: 'analgesik' }, jwt)).status, 409, 'nama sudah dipakai kategori lain');
+  assert.equal((await cat('PATCH', 'Tidak Ada', { name: 'Baru' }, jwt)).status, 404);
+  assert.equal((await cat('PATCH', 'Lambung', { name: 'LAMBUNG' }, jwt)).status, 200, 'mengubah huruf besar/kecil sendiri boleh');
+  assert.deepEqual(db.state.logs.map(l => l.action), ['category_rename: Mukolitik -> Mukolitik & Ekspektoran', 'category_rename: Lambung -> LAMBUNG']);
+});
+
+test('a category still used by medicines cannot be deleted; an unused one can', async () => {
+  db.state.categories = [...MASTER];
+  const jwt = token(ID.kepala);
+  const blocked = await cat('DELETE', 'Analgesik', {}, jwt);
+  assert.equal(blocked.status, 409);
+  assert.equal(blocked.data.message, 'Kategori masih dipakai oleh 1 obat. Pindahkan obat tersebut ke kategori lain lebih dulu.');
+  assert.ok(db.state.categories.includes('Analgesik'));
+  const removed = await cat('DELETE', 'Antasida', {}, jwt);
+  assert.equal(removed.status, 200);
+  assert.ok(!db.state.categories.includes('Antasida'));
+  assert.equal((await cat('DELETE', 'Antasida', {}, jwt)).status, 404);
+  assert.equal((await request('/api/medicines', { method: 'POST', body: newMedicine({ category: 'Antasida' }), jwt })).status, 400, 'kategori terhapus tidak bisa dipilih');
+  assert.deepEqual(db.state.logs.map(l => l.action), ['category_delete: name=Antasida']);
 });
 
 test('only Kepala Farmasi can add or change medicine status (SRS 2.3)', async () => {
